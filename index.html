@@ -905,21 +905,44 @@ document.addEventListener('keyup',e=>{const m=keymap[e.code];if(!m)return;
  else setInput(mode==='guest'?1:0,m[1],0);});
 
 /* ---------- PeerJS online ---------- */
-let peer=null,conn=null,roomCode='',peerReady=false;
+let peer=null,conn=null,roomCode='',peerReady=false,peerSeq=0,joinTimer=null;
 const PREFIX='pip-pop-coop-';
+/* Host registers a deterministic PeerJS ID derived from the room code, and the
+   guest connects to exactly the same ID — that is the whole room lookup.
+   ICE: Google STUN for NAT traversal, PeerJS TURN relay as fallback (mobile
+   carrier NAT often blocks direct peer-to-peer). Signaling stays on the
+   default PeerJS cloud (0.peerjs.com). */
+function peerOpts(){return{debug:0,config:{iceServers:[
+ {urls:'stun:stun.l.google.com:19302'},
+ {urls:'stun:stun1.l.google.com:19302'},
+ {urls:'stun:stun2.l.google.com:19302'},
+ {urls:['turn:eu-0.turn.peerjs.com:3478','turn:us-0.turn.peerjs.com:3478'],
+  username:'peerjs',credential:'peerjsp'}],
+ sdpSemantics:'unified-plan'}};}
+function roomPeerId(code){return PREFIX+code.toLowerCase();}
+/* Phones freeze background tabs and drop the signaling socket; re-register
+   the same room ID as soon as the host comes back to the game. */
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden&&peer&&peer.disconnected&&!peer.destroyed){
+  try{peer.reconnect();}catch(e){}}});
 function send(msg){if(conn&&conn.open)try{conn.send(msg);}catch(e){}}
 function sendInput(){send({t:'input',l:inputs[1].l,r:inputs[1].r,j:inputs[1].j});}
 function updateConnPill(){const el=$('connPill');
  if(mode==='host')el.textContent=conn&&conn.open?'🟢 Buddy connected · Room '+roomCode:'🟡 Waiting for buddy · Room '+roomCode;
  else if(mode==='guest')el.textContent=conn&&conn.open?'🟢 Connected · Room '+roomCode:'🟡 Connecting…';}
-function cleanupPeer(){try{if(conn)conn.close();}catch(e){}try{if(peer)peer.destroy();}catch(e){}
- peer=null;conn=null;peerReady=false;}
-function wireConn(c,isHost){
- conn=c;
- c.on('open',()=>{updateConnPill();
-  if(isHost){$('hostStatus').textContent='🎉 Buddy joined! Press Start when ready.';
+function cleanupPeer(){peerSeq++; /* invalidate any in-flight create/join attempt */
+ if(joinTimer){clearTimeout(joinTimer);joinTimer=null;}
+ try{if(conn)conn.close();}catch(e){}try{if(peer)peer.destroy();}catch(e){}
+ peer=null;conn=null;peerReady=false;
+ const jb=$('doJoinBtn');if(jb)jb.disabled=false;}
+function wireConn(c,isHost,onFail,onOpen){
+ conn=c;let opened=false,failed=false;
+ const fail=()=>{if(opened||failed)return;failed=true;if(onFail)onFail();};
+ c.on('open',()=>{opened=true;updateConnPill();if(onOpen)onOpen();
+  if(isHost){$('hostStatus').textContent='🎉 Connected! Buddy joined — press Start when ready.';
    $('hostStatus').className='status';$('hostStartBtn').disabled=false;sfx('key');}
-  else{$('joinStatus').textContent='✅ Connected! Waiting for host to start…';sfx('key');}});
+  else{$('joinStatus').textContent='✅ Connected! Waiting for host to start…';
+   $('joinStatus').className='status';$('doJoinBtn').disabled=true;sfx('key');}});
  c.on('data',d=>{if(!d||!d.t)return;
   if(isHost&&d.t==='input'){inputs[1]={l:d.l?1:0,r:d.r?1:0,j:d.j?1:0};}
   else if(isHost&&d.t==='pauseReq'){if(screen==='playing')pauseGame();else if(screen==='paused')resumeGame();}
@@ -932,23 +955,67 @@ function wireConn(c,isHost){
      $('pauseNote').textContent='Host paused the game.';$('resumeBtn').disabled=true;}
     else if(!d.on&&screen==='paused'){screen='playing';show(null);$('resumeBtn').disabled=false;}}
  });
- c.on('close',()=>{if(screen==='playing'||screen==='paused'||screen==='done'){
-   screen='menu';show('discOv');setPlayingUI(false);}updateConnPill();});
- c.on('error',()=>{});
+ c.on('close',()=>{if(!opened){fail();return;}
+  const wasCurrent=(conn===c);if(wasCurrent)conn=null;
+  if(wasCurrent&&(screen==='playing'||screen==='paused'||screen==='done')){
+   screen='menu';show('discOv');setPlayingUI(false);}
+  else if(wasCurrent&&isHost){
+   $('hostStatus').textContent='🟡 Buddy left — waiting for buddy…';
+   $('hostStatus').className='status';$('hostStartBtn').disabled=true;}
+  else if(wasCurrent){
+   $('joinStatus').textContent='⚠️ Host disconnected. Ask for a new code and join again.';
+   $('joinStatus').className='status err';$('doJoinBtn').disabled=false;}
+  updateConnPill();});
+ c.on('error',()=>{fail();});
 }
 function makeCode(){const chars='ABCDEFGHJKMNPQRSTUVWXYZ23456789';let s='';
  for(let i=0;i<5;i++)s+=chars[Math.floor(Math.random()*chars.length)];return s;}
-function createRoom(){
- cleanupPeer();roomCode=makeCode();
- $('roomCode').textContent=roomCode;
+function createRoom(attempt){
+ attempt=attempt||0;
+ cleanupPeer();const seq=peerSeq;roomCode=makeCode();
+ /* Reveal the code only AFTER signaling confirms the room ID is registered.
+    Showing it earlier lets the buddy join a room that does not exist yet. */
+ $('roomCode').textContent='·····';$('copyBtn').disabled=true;
  if(typeof Peer==='undefined'){$('hostStatus').textContent='⚠️ Online could not start on this browser. Try Chrome, or play Same Phone mode.';
   $('hostStatus').className='status err';return;}
  $('hostStatus').textContent='Creating room…';
  $('hostStatus').className='status';$('hostStartBtn').disabled=true;
- peer=new Peer(PREFIX+roomCode.toLowerCase());
- peer.on('open',()=>{peerReady=true;$('hostStatus').textContent='🟡 Room ready — waiting for your buddy to join…';});
- peer.on('connection',c=>{if(conn&&conn.open){c.close();return;}wireConn(c,true);});
- peer.on('error',e=>{if(e.type==='unavailable-id'){createRoom();return;}
+ const p=new Peer(roomPeerId(roomCode),peerOpts());peer=p;
+ let reconnectTimer=null;
+ const scheduleReconnect=()=>{ /* backoff: never hammer signaling on a dead network */
+  if(reconnectTimer||seq!==peerSeq)return;
+  reconnectTimer=setTimeout(()=>{reconnectTimer=null;
+   if(seq===peerSeq&&p.disconnected&&!p.destroyed){try{p.reconnect();}catch(e){}}},3000);};
+ p.on('open',()=>{if(seq!==peerSeq)return;peerReady=true;
+  $('roomCode').textContent=roomCode;$('copyBtn').disabled=false;
+  if(!(conn&&conn.open)){
+   $('hostStatus').textContent='🟡 Waiting for buddy… Send the code, and keep this screen open until they join.';
+   $('hostStatus').className='status';}
+  updateConnPill();});
+ p.on('connection',c=>{if(seq!==peerSeq){c.close();return;}
+  /* In the lobby the newest connection wins: a buddy whose first attempt
+     half-opened and retried must not be locked out by their own stale conn.
+     Mid-game, never let a stray connection kick the real buddy. */
+  if(conn&&conn.open&&screen!=='menu'){c.close();return;}
+  if(conn&&conn!==c){try{conn.close();}catch(e){}}
+  $('hostStatus').textContent='🟡 Buddy connecting…';$('hostStatus').className='status';
+  wireConn(c,true);});
+ p.on('disconnected',()=>{if(seq!==peerSeq||p.destroyed)return;peerReady=false;
+  if(!(conn&&conn.open)){
+   $('hostStatus').textContent='🟡 Connection lost — reconnecting room…';
+   $('hostStatus').className='status';}
+  scheduleReconnect();});
+ p.on('error',e=>{if(seq!==peerSeq)return;
+  if(e.type==='unavailable-id'){ /* code collision: silently pick a new code */
+   if(attempt<5){createRoom(attempt+1);return;}
+   $('hostStatus').textContent='⚠️ Could not create a room. Tap Back and try again.';
+   $('hostStatus').className='status err';return;}
+  if(e.type==='network'||e.type==='server-error'||e.type==='socket-error'||e.type==='socket-closed'){
+   if(!(conn&&conn.open)){
+    $('hostStatus').textContent='🟡 Connection lost — reconnecting room…';
+    $('hostStatus').className='status';}
+   scheduleReconnect();
+   return;}
   $('hostStatus').textContent='⚠️ Could not create room ('+e.type+'). Try again.';
   $('hostStatus').className='status err';});
 }
@@ -957,15 +1024,47 @@ function joinRoom(){
  if(code.length<5){$('joinStatus').textContent='Type the full 5-letter code.';$('joinStatus').className='status err';return;}
  if(typeof Peer==='undefined'){$('joinStatus').textContent='⚠️ Online could not start on this browser. Try Chrome.';
   $('joinStatus').className='status err';return;}
- cleanupPeer();roomCode=code;
- $('joinStatus').textContent='Connecting to room '+code+'…';$('joinStatus').className='status';
- peer=new Peer();
- peer.on('open',()=>{const c=peer.connect(PREFIX+code.toLowerCase(),{reliable:true});wireConn(c,false);
-  setTimeout(()=>{if(!conn||!conn.open){if(screen==='menu'){
-   $('joinStatus').textContent='⚠️ No room found with that code. Check the code and that your buddy is waiting.';
-   $('joinStatus').className='status err';}}},9000);});
- peer.on('error',e=>{$('joinStatus').textContent='⚠️ Connection failed ('+e.type+'). Try again.';
-  $('joinStatus').className='status err';});
+ cleanupPeer();const seq=peerSeq;roomCode=code;mode='guest';
+ $('doJoinBtn').disabled=true;
+ const MAX=4;let attempt=0; /* first try + 3 retries */
+ const status=(t,err)=>{$('joinStatus').textContent=t;
+  $('joinStatus').className='status'+(err?' err':'');};
+ const tryOnce=()=>{
+  if(seq!==peerSeq)return;
+  attempt++;
+  status(attempt===1?'Connecting to room '+code+'…'
+   :'Room not ready yet — retrying ('+attempt+'/'+MAX+')… Ask your buddy to keep the code screen open.');
+  /* Guest also gets a custom ID, never a server-assigned random one: with a
+     random guest ID already connected, PeerJS cloud closes the host's socket
+     when it registers its room ID from the same public IP (same Wi-Fi) —
+     verified against 0.peerjs.com. Custom+custom connects fine. */
+  const p=new Peer('pip-pop-guest-'+Math.random().toString(36).slice(2,12),peerOpts());
+  peer=p;let settled=false;
+  const retryOrFail=()=>{
+   if(settled||seq!==peerSeq)return;settled=true;
+   if(joinTimer){clearTimeout(joinTimer);joinTimer=null;}
+   try{if(conn)conn.close();}catch(e){}conn=null;
+   try{p.destroy();}catch(e){}if(peer===p)peer=null;peerReady=false;
+   if(attempt<MAX){joinTimer=setTimeout(tryOnce,2500);}
+   else{$('doJoinBtn').disabled=false;
+    status('⚠️ Could not connect to room '+code+'. Check the code, and make sure your buddy created the room and is still on the waiting screen, then tap Join again.',true);}};
+  /* A connect that neither opens nor errors (ICE stuck) must not hang forever. */
+  joinTimer=setTimeout(retryOrFail,9000);
+  p.on('open',()=>{if(seq!==peerSeq||settled)return;peerReady=true;
+   const c=p.connect(roomPeerId(code),{reliable:true});
+   wireConn(c,false,retryOrFail,()=>{
+    settled=true;if(joinTimer){clearTimeout(joinTimer);joinTimer=null;}});});
+  p.on('disconnected',()=>{if(seq===peerSeq&&!(conn&&conn.open))retryOrFail();});
+  p.on('error',e=>{if(seq!==peerSeq||settled)return;
+   /* peer-unavailable usually just means the host has not finished
+      registering (or briefly dropped) — retry instead of giving up. */
+   if(e.type==='peer-unavailable'||e.type==='network'||e.type==='server-error'
+      ||e.type==='socket-error'||e.type==='socket-closed'){retryOrFail();return;}
+   settled=true;if(joinTimer){clearTimeout(joinTimer);joinTimer=null;}
+   $('doJoinBtn').disabled=false;
+   status('⚠️ Connection failed ('+e.type+'). Try again.',true);});
+ };
+ tryOnce();
 }
 /* host -> guest snapshot */
 let snapTimer=0;
@@ -1028,7 +1127,8 @@ $('copyBtn').onclick=async()=>{let ok=false;
  if(ok){$('copyBtn').textContent='✅ Copied!';setTimeout(()=>$('copyBtn').textContent='📋 Copy Code',1600);}
  else{$('hostStatus').textContent='Your code is '+roomCode+' — long-press it above to copy.';
   $('hostStatus').className='status';}};
-$('hostStartBtn').onclick=()=>{sfx('click');send({t:'start',level:startLevelPick});
+$('hostStartBtn').onclick=()=>{if(!(conn&&conn.open))return;
+ sfx('click');send({t:'start',level:startLevelPick});
  startGame('host',startLevelPick);};
 $('localBtn').onclick=()=>{audio();sfx('click');startGame('local',startLevelPick);};
 $('soloBtn').onclick=()=>{audio();sfx('click');soloActive=0;startGame('solo',startLevelPick);};
